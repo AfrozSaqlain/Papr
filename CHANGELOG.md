@@ -9,9 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Online Sync**: Library papers and their metadata are now synced to GitHub, so that all papers stay synchronized when a user downloads *Papr* on a new machine.
+- **PDF Highlighting**: Added in-PDF highlighting and erasing in the internal PDF viewer (`p` to toggle highlight mode, `e` to toggle eraser mode, mouse drag to draw or erase), with highlights automatically persisted across sessions.
+- **Typst CLI Compilation**: Added `papr compile <TYPST-FILE>` to compile standalone `.typ` files to PDF using Papr's embedded Typst compiler.
+- **Project Type Labels**: Projects in the project list now display whether they are `[Typst]` or `[LaTeX]` projects.
 
 ### Changed
-- **PDF Reading**: Papr now tracks the page where you left off so that reopening a paper resumes from that page. Additionally, papers in the reading queue are now removed only once the user reaches the last page, rather than just opening the paper.
+- **PDF Reading**: Papr now tracks the page and scroll position where you left off so that reopening a paper resumes from that exact spot. Additionally, papers in the reading queue are now removed only once the user reaches the last page, rather than just opening the paper.
+- **Project Closing Shortcut**: Pressing `q` while inside an open project now closes the project instead of quitting Papr.
+
+### Fixed
+- **Reading Status & Mark Unread**: Fixed reading status transitions for queued papers (distinguishing `queued` from `queued & reading`) and fixed pressing `u` to mark a paper unread so it resets saved reading progress back to page 1.
+
+### Performance
+- **Dashboard Loading**: Added per-keyword SQLite caching for daily dashboard feeds to speed up dashboard loading.
 
 ## [0.1.2]
 

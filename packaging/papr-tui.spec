@@ -1,5 +1,5 @@
 Name:           papr-tui
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Keyboard-first terminal workspace for researchers
 
@@ -43,6 +43,9 @@ install -Dpm0644 README.md %{buildroot}%{_docdir}/%{name}/README.md
 %{_bindir}/papr
 
 %changelog
+* Mon Nov 30 2026 Papr contributors <sqn3680@gmail.com> - 0.1.3-1
+- Release 0.1.3
+
 * Tue Nov 03 2026 Papr contributors <sqn3680@gmail.com> - 0.1.2-1
 - Release 0.1.2
 
