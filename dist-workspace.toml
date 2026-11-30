@@ -30,3 +30,6 @@ hosting = "github"
 unix-archive = ".tar.gz"
 # The archive format to use for windows builds
 windows-archive = ".zip"
+
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
