@@ -54,7 +54,7 @@
 //!   The default is `file`, except in SSH sessions where the terminal cannot
 //!   read local files.
 
-use crate::state::{App, Page, PdfAnnotationTool};
+use crate::state::{App, AppMode, Page, PdfAnnotationTool};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as FmtWrite;
@@ -134,6 +134,7 @@ struct CropKey {
     /// scroll crop, so it must not reuse an encoded scroll-mode frame.
     page_fit: bool,
     transparent_padding: bool,
+    dark_mode: bool,
 }
 
 /// The result of one encode pass: the Kitty escape string that uploads the
@@ -246,6 +247,7 @@ struct PageCache {
     active_stroke: Option<(PathBuf, usize, PdfHighlightStroke)>,
     last_eraser_pos: Option<(PathBuf, usize, (f32, f32))>,
     last_geometry: LastViewerGeometry,
+    dark_mode: bool,
 }
 
 /// Lifecycle of a whole-page Kitty image used by continuous scrolling.
@@ -279,47 +281,52 @@ impl KittyUpload {
 
 static CACHE: OnceLock<Arc<Mutex<PageCache>>> = OnceLock::new();
 
+impl PageCache {
+    fn new(picker: Option<Picker>) -> Self {
+        Self {
+            picker,
+            pages: HashMap::new(),
+            in_flight: std::collections::HashSet::new(),
+            document_generations: HashMap::new(),
+            page_counts: HashMap::new(),
+            page_count_in_flight: HashSet::new(),
+            document_widths: HashMap::new(),
+            temp_files: Vec::new(),
+            render_queue: VecDeque::new(),
+            active_renders: 0,
+            render_cancellations: HashMap::new(),
+            last_viewport_h: 600,
+            target_page: 1,
+            target_scroll_px: 0.0,
+            current_page: 1,
+            current_scroll_px: 0.0,
+            initial_scroll_ratio: None,
+            last_update: None,
+            last_crop_key: None,
+            last_encoded: None,
+            next_kitty_id: 1,
+            pending_kitty_deletes: Vec::new(),
+            resident_kitty_image: None,
+            page_gap: 0.0,
+            default_page_h: 1000.0,
+            uploads: HashMap::new(),
+            placed: HashSet::new(),
+            graphics_output: String::new(),
+            continuous_drawn: false,
+            continuous_pending: false,
+            visible_last_page: 0,
+            highlights: HashMap::new(),
+            active_stroke: None,
+            last_eraser_pos: None,
+            last_geometry: LastViewerGeometry::default(),
+            dark_mode: false,
+        }
+    }
+}
+
 fn get_cache() -> Arc<Mutex<PageCache>> {
     CACHE
-        .get_or_init(|| {
-            Arc::new(Mutex::new(PageCache {
-                picker: Picker::from_query_stdio().ok(),
-                pages: HashMap::new(),
-                in_flight: std::collections::HashSet::new(),
-                document_generations: HashMap::new(),
-                page_counts: HashMap::new(),
-                page_count_in_flight: HashSet::new(),
-                document_widths: HashMap::new(),
-                temp_files: Vec::new(),
-                render_queue: VecDeque::new(),
-                active_renders: 0,
-                render_cancellations: HashMap::new(),
-                last_viewport_h: 600,
-                target_page: 1,
-                target_scroll_px: 0.0,
-                current_page: 1,
-                current_scroll_px: 0.0,
-                initial_scroll_ratio: None,
-                last_update: None,
-                last_crop_key: None,
-                last_encoded: None,
-                next_kitty_id: 1,
-                pending_kitty_deletes: Vec::new(),
-                resident_kitty_image: None,
-                page_gap: 0.0,
-                default_page_h: 1000.0,
-                uploads: HashMap::new(),
-                placed: HashSet::new(),
-                graphics_output: String::new(),
-                continuous_drawn: false,
-                continuous_pending: false,
-                visible_last_page: 0,
-                highlights: HashMap::new(),
-                active_stroke: None,
-                last_eraser_pos: None,
-                last_geometry: LastViewerGeometry::default(),
-            }))
-        })
+        .get_or_init(|| Arc::new(Mutex::new(PageCache::new(Picker::from_query_stdio().ok()))))
         .clone()
 }
 
@@ -814,8 +821,13 @@ fn pump_render_queue() {
                             .as_ref()
                             .filter(|(p, pg, _)| p == &pdf_path && *pg == page)
                             .map(|(_, _, pts)| pts.as_slice());
-                        page_data.image =
-                            composite_page_highlights(&page_data.base_image, strokes, active);
+                        let dark_mode = g.dark_mode;
+                        page_data.image = composite_page_highlights(
+                            &page_data.base_image,
+                            strokes,
+                            active,
+                            dark_mode,
+                        );
                         g.pages.insert(key, page_data);
                         if raster.exists() && !g.temp_files.iter().any(|(_, file)| file == &raster)
                         {
@@ -1588,6 +1600,7 @@ fn prepare_viewer_frame(
     let Ok(mut cache) = cache_arc.lock() else {
         return None;
     };
+    sync_cache_dark_mode(&mut cache, app.pdf_dark_mode);
     let Some(picker) = cache.picker.as_ref() else {
         drop(cache);
         frame.render_widget(
@@ -1848,6 +1861,7 @@ fn draw_cropped(
         crop_h: pixel_h,
         page_fit,
         transparent_padding,
+        dark_mode: app.pdf_dark_mode,
     };
 
     let needs_encode = view.last_crop_key.as_ref() != Some(&crop_key);
@@ -2194,8 +2208,14 @@ fn encode_pdf_crop(
 ) -> bool {
     let page_height = context.page_data.pixel_h;
     let transparent_padding = context.crop_key.transparent_padding;
+    let dark_mode = context.crop_key.dark_mode;
     let cropped = if context.page_fit {
-        fit_page_to_viewport(&context.page_data.image, context.pixel_w, context.pixel_h)
+        fit_page_to_viewport(
+            &context.page_data.image,
+            context.pixel_w,
+            context.pixel_h,
+            dark_mode,
+        )
     } else if context.scroll_px + context.pixel_h > page_height
         && context.current_page < context.total_pages
     {
@@ -2309,7 +2329,12 @@ fn blit_kitty_frame(frame: &mut Frame<'_>, area: Rect, occlusion: Option<Rect>) 
 /// Letterbox a page into the available pane pixels without cropping it.
 /// Project Preview uses this to make each navigation step correspond to one
 /// complete PDF page regardless of the page's aspect ratio.
-fn fit_page_to_viewport(page: &RgbaImage, viewport_w: u32, viewport_h: u32) -> DynamicImage {
+fn fit_page_to_viewport(
+    page: &RgbaImage,
+    viewport_w: u32,
+    viewport_h: u32,
+    dark_mode: bool,
+) -> DynamicImage {
     let scaled = DynamicImage::ImageRgba8(page.clone())
         .resize(
             viewport_w,
@@ -2317,7 +2342,17 @@ fn fit_page_to_viewport(page: &RgbaImage, viewport_w: u32, viewport_h: u32) -> D
             image::imageops::FilterType::Triangle,
         )
         .into_rgba8();
-    let mut canvas = RgbaImage::from_pixel(viewport_w, viewport_h, Rgba([255, 255, 255, 255]));
+    let letterbox_bg = if dark_mode {
+        Rgba([
+            DARK_PAPER_LEVEL_U8,
+            DARK_PAPER_LEVEL_U8,
+            DARK_PAPER_LEVEL_U8,
+            255,
+        ])
+    } else {
+        Rgba([255, 255, 255, 255])
+    };
+    let mut canvas = RgbaImage::from_pixel(viewport_w, viewport_h, letterbox_bg);
     let x = i64::from(viewport_w.saturating_sub(scaled.width()) / 2);
     let y = i64::from(viewport_h.saturating_sub(scaled.height()) / 2);
     image::imageops::overlay(&mut canvas, &scaled, x, y);
@@ -2342,6 +2377,8 @@ fn render_status_bar(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    let embedded_project_preview =
+        app.page == Page::Projects && app.active_project.is_some() && app.mode != AppMode::PdfView;
     let mut spans = vec![
         Span::styled(
             format!(" {filename} "),
@@ -2353,11 +2390,23 @@ fn render_status_bar(
             format!(" │ {}/{} ", page, app.pdf_viewer_total_pages),
             Style::default().fg(Color::White),
         ),
-        Span::styled(
+    ];
+    if !embedded_project_preview {
+        spans.push(Span::styled(
             format!(" │ {scroll}/{max_scroll} rows "),
             Style::default().fg(Color::DarkGray),
-        ),
-    ];
+        ));
+    }
+    if app.pdf_dark_mode {
+        spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            " DARK ",
+            Style::default()
+                .fg(Color::Rgb(235, 238, 245))
+                .bg(Color::Rgb(58, 64, 90))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     match app.pdf_annotation_tool {
         PdfAnnotationTool::None => {}
         PdfAnnotationTool::Highlight => {
@@ -2381,10 +2430,12 @@ fn render_status_bar(
             ));
         }
     }
-    spans.push(Span::styled(
-        " │ Esc:exit  ↑↓/jk:scroll  PgUp/Dn:page  p:highlight  e:eraser ",
-        Style::default().fg(Color::DarkGray),
-    ));
+    let hint = if embedded_project_preview {
+        " │ ↑↓/PgUp/Dn:page  d:dark  Tab:build "
+    } else {
+        " │ Esc:exit  ↑↓/jk:scroll  PgUp/Dn:page  d:dark  p:highlight  e:eraser "
+    };
+    spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     let status = Line::from(spans);
     let status_bg = if app.settings_modal.transparent_background {
         Color::Reset
@@ -2715,10 +2766,15 @@ fn refresh_page_highlights(g: &mut PageCache, pdf_path: &Path, page: usize) {
         .collect::<Vec<_>>();
 
     let use_file = kitty_file_transfer_enabled();
+    let dark_mode = g.dark_mode;
     for key in matching_keys {
         let updated_image = if let Some(rendered) = g.pages.get_mut(&key) {
-            rendered.image =
-                composite_page_highlights(&rendered.base_image, &strokes, active.as_deref());
+            rendered.image = composite_page_highlights(
+                &rendered.base_image,
+                &strokes,
+                active.as_deref(),
+                dark_mode,
+            );
             Some(Arc::clone(&rendered.image))
         } else {
             None
@@ -2767,6 +2823,100 @@ fn make_kitty_upload_ready(
     KittyUpload::Ready { id, command, file }
 }
 
+const DARK_PAPER_LEVEL: u32 = 26;
+const DARK_PAPER_LEVEL_U8: u8 = 26;
+const DARK_INK_LEVEL: u32 = 238;
+const DARK_LEVEL_SPAN: u32 = DARK_INK_LEVEL - DARK_PAPER_LEVEL;
+
+fn sync_cache_dark_mode(g: &mut PageCache, dark_mode: bool) {
+    if g.dark_mode == dark_mode {
+        return;
+    }
+    g.dark_mode = dark_mode;
+    let keys = g.pages.keys().cloned().collect::<Vec<_>>();
+    let use_file = kitty_file_transfer_enabled();
+    for key in keys {
+        let (pdf_path, _, page, _, _) = &key;
+        let strokes = g
+            .highlights
+            .get(&(pdf_path.clone(), *page))
+            .cloned()
+            .unwrap_or_default();
+        let active = g
+            .active_stroke
+            .as_ref()
+            .filter(|(p, pg, _)| p == pdf_path && *pg == *page)
+            .map(|(_, _, pts)| pts.clone());
+        let updated_image = if let Some(rendered) = g.pages.get_mut(&key) {
+            rendered.image = composite_page_highlights(
+                &rendered.base_image,
+                &strokes,
+                active.as_deref(),
+                dark_mode,
+            );
+            Some(Arc::clone(&rendered.image))
+        } else {
+            None
+        };
+        if let Some(image) = updated_image
+            && g.uploads.contains_key(&key)
+        {
+            let was_resident = !matches!(g.uploads.get(&key), Some(KittyUpload::Preparing { .. }));
+            let doc_path = key.0.clone();
+            drop_uploads(g, |k| k == &key);
+            if was_resident {
+                let id = g.next_kitty_id;
+                g.next_kitty_id = g.next_kitty_id.wrapping_add(1).max(1);
+                let upload =
+                    make_kitty_upload_ready(&doc_path, id, &image, use_file, &mut g.temp_files);
+                g.uploads.insert(key, upload);
+            }
+        }
+    }
+    g.last_crop_key = None;
+    g.last_encoded = None;
+}
+
+/// Transform a single RGBA pixel into dark mode by reflecting lightness while
+/// keeping chromatic hue intact (so blue stays blue, red stays red, etc.).
+#[inline]
+fn dark_mode_pixel([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let sum = i32::from(max) + i32::from(min);
+    let mut r1 = u32::try_from(i32::from(r) + 255 - sum).unwrap_or(0);
+    let mut g1 = u32::try_from(i32::from(g) + 255 - sum).unwrap_or(0);
+    let mut b1 = u32::try_from(i32::from(b) + 255 - sum).unwrap_or(0);
+
+    // Lift perceptually dark saturated colours (e.g. pure blue hyperref links
+    // or dark crimson curves) so they keep strong contrast on dark paper while
+    // leaving grays, pastel boxes, and bright hues untouched.
+    let y_orig = (54 * u32::from(r) + 183 * u32::from(g) + 18 * u32::from(b)) / 255;
+    let darkness = 255 - y_orig;
+    let y_reflected = (54 * r1 + 183 * g1 + 18 * b1) / 255;
+    if darkness > y_reflected {
+        let lift = ((darkness - y_reflected) * 102) / 255;
+        r1 += ((255 - r1) * lift + 127) / 255;
+        g1 += ((255 - g1) * lift + 127) / 255;
+        b1 += ((255 - b1) * lift + 127) / 255;
+    }
+
+    let map_channel = |v: u32| -> u8 {
+        u8::try_from(DARK_PAPER_LEVEL + (v * DARK_LEVEL_SPAN + 127) / 255)
+            .unwrap_or(DARK_PAPER_LEVEL_U8)
+    };
+    [map_channel(r1), map_channel(g1), map_channel(b1), a]
+}
+
+fn dark_mode_image(base: &RgbaImage) -> RgbaImage {
+    let (width, height) = base.dimensions();
+    let mut raw = base.as_raw().clone();
+    for pixel in raw.as_chunks_mut::<4>().0 {
+        *pixel = dark_mode_pixel(*pixel);
+    }
+    RgbaImage::from_raw(width, height, raw).unwrap_or_else(|| base.clone())
+}
+
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -2776,15 +2926,24 @@ fn composite_page_highlights(
     base: &Arc<RgbaImage>,
     strokes: &[PdfHighlightStroke],
     active: Option<&[(f32, f32)]>,
+    dark_mode: bool,
 ) -> Arc<RgbaImage> {
-    if strokes.is_empty() && active.is_none_or(<[_]>::is_empty) {
+    let has_highlights = !strokes.is_empty() || !active.is_none_or(<[_]>::is_empty);
+    if !has_highlights && !dark_mode {
         return Arc::clone(base);
     }
     let (width, height) = base.dimensions();
     if width == 0 || height == 0 {
         return Arc::clone(base);
     }
-    let mut img = (**base).clone();
+    let mut img = if dark_mode {
+        dark_mode_image(base)
+    } else {
+        (**base).clone()
+    };
+    if !has_highlights {
+        return Arc::new(img);
+    }
     let w_f = width as f32;
     let h_f = height as f32;
     let limit_x = (w_f - 1.0).max(0.0);
@@ -2805,12 +2964,28 @@ fn composite_page_highlights(
         };
         if stroke.len() == 1 {
             let p = to_px(stroke[0]);
-            rasterize_highlight_segment(&mut img, &mut visited, p, p, radius_px, radius_sq);
+            rasterize_highlight_segment(
+                &mut img,
+                &mut visited,
+                p,
+                p,
+                radius_px,
+                radius_sq,
+                dark_mode,
+            );
         } else {
             for pair in stroke.windows(2) {
                 let a = to_px(pair[0]);
                 let b = to_px(pair[1]);
-                rasterize_highlight_segment(&mut img, &mut visited, a, b, radius_px, radius_sq);
+                rasterize_highlight_segment(
+                    &mut img,
+                    &mut visited,
+                    a,
+                    b,
+                    radius_px,
+                    radius_sq,
+                    dark_mode,
+                );
             }
         }
     }
@@ -2829,6 +3004,7 @@ fn rasterize_highlight_segment(
     b: (f32, f32),
     radius_px: f32,
     radius_sq: f32,
+    dark_mode: bool,
 ) {
     let (width, height) = img.dimensions();
     let left = (a.0.min(b.0) - radius_px).floor().max(0.0) as u32;
@@ -2848,8 +3024,19 @@ fn rasterize_highlight_segment(
             if point_to_segment_dist_sq((px as f32, py_f), a, b) <= radius_sq {
                 visited[idx] = true;
                 let pixel = img.get_pixel_mut(px, py);
-                pixel.0[1] = u8::try_from((u16::from(pixel.0[1]) * 240) / 255).unwrap_or(pixel.0[1]);
-                pixel.0[2] = u8::try_from((u16::from(pixel.0[2]) * 96) / 255).unwrap_or(pixel.0[2]);
+                if dark_mode {
+                    pixel.0[0] = u8::try_from((u16::from(pixel.0[0]) * 183 + 255 * 72) / 255)
+                        .unwrap_or(pixel.0[0]);
+                    pixel.0[1] = u8::try_from((u16::from(pixel.0[1]) * 183 + 220 * 72) / 255)
+                        .unwrap_or(pixel.0[1]);
+                    pixel.0[2] = u8::try_from((u16::from(pixel.0[2]) * 183 + 40 * 72) / 255)
+                        .unwrap_or(pixel.0[2]);
+                } else {
+                    pixel.0[1] =
+                        u8::try_from((u16::from(pixel.0[1]) * 240) / 255).unwrap_or(pixel.0[1]);
+                    pixel.0[2] =
+                        u8::try_from((u16::from(pixel.0[2]) * 96) / 255).unwrap_or(pixel.0[2]);
+                }
             }
         }
     }
@@ -3400,6 +3587,7 @@ mod kitty_placeholder_tests {
             crop_h: 1,
             page_fit: false,
             transparent_padding: false,
+            dark_mode: false,
         });
         state.last_encoded = Some(EncodedFrame {
             transmit_seq: String::new(),
@@ -3506,6 +3694,7 @@ mod kitty_placeholder_tests {
                 crop_h: 1,
                 page_fit: true,
                 transparent_padding: false,
+                dark_mode: false,
             });
             state.last_encoded = Some(EncodedFrame {
                 transmit_seq: "old upload".into(),
@@ -3733,6 +3922,101 @@ mod kitty_placeholder_tests {
         }
 
         release_document(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn dark_mode_inverts_paper_and_ink_while_preserving_curve_hues() {
+        // White paper becomes dark surface; black text becomes light ink.
+        let paper = dark_mode_pixel([255, 255, 255, 255]);
+        assert_eq!(
+            paper,
+            [
+                DARK_PAPER_LEVEL_U8,
+                DARK_PAPER_LEVEL_U8,
+                DARK_PAPER_LEVEL_U8,
+                255
+            ]
+        );
+
+        let ink = dark_mode_pixel([0, 0, 0, 255]);
+        assert_eq!(ink, [238, 238, 238, 255]);
+
+        // Pure blue and plot-blue curves stay blue (B remains dominant, not yellow).
+        let pure_blue = dark_mode_pixel([0, 0, 255, 255]);
+        assert!(pure_blue[2] > pure_blue[0] + 100);
+        assert_eq!(pure_blue[0], pure_blue[1]);
+
+        let plot_blue = dark_mode_pixel([31, 119, 180, 255]);
+        assert!(plot_blue[2] > plot_blue[1]);
+        assert!(plot_blue[1] > plot_blue[0]);
+
+        // Red curve stays red (R remains dominant, not cyan).
+        let pure_red = dark_mode_pixel([255, 0, 0, 255]);
+        assert!(pure_red[0] > pure_red[1] + 100);
+        assert_eq!(pure_red[1], pure_red[2]);
+
+        // Green curve stays green (G remains dominant, not magenta).
+        let green = dark_mode_pixel([0, 180, 0, 255]);
+        assert!(green[1] > green[0] + 100);
+        assert_eq!(green[0], green[2]);
+    }
+
+    #[test]
+    fn toggling_dark_mode_dynamically_updates_and_restores_cached_pages() -> anyhow::Result<()> {
+        let path = PathBuf::from("/tmp/papr-dynamic-dark-mode-test.pdf");
+        let mut raw = RgbaImage::from_pixel(4, 4, Rgba([255, 255, 255, 255]));
+        raw.put_pixel(1, 1, Rgba([0, 0, 0, 255]));
+        raw.put_pixel(2, 1, Rgba([31, 119, 180, 255])); // blue curve
+        raw.put_pixel(3, 1, Rgba([214, 39, 40, 255])); // red curve
+        let base_image = Arc::new(raw);
+
+        let mut cache = PageCache::new(None);
+        let key = (path, 0, 1, DPI, 4);
+        cache.pages.insert(
+            key.clone(),
+            RenderedPage {
+                pixel_h: 4,
+                image: Arc::clone(&base_image),
+                base_image: Arc::clone(&base_image),
+            },
+        );
+
+        sync_cache_dark_mode(&mut cache, true);
+        {
+            let rendered = cache
+                .pages
+                .get(&key)
+                .ok_or_else(|| anyhow::anyhow!("missing cached page"))?;
+            assert_eq!(
+                *rendered.image.get_pixel(0, 0),
+                Rgba([
+                    DARK_PAPER_LEVEL_U8,
+                    DARK_PAPER_LEVEL_U8,
+                    DARK_PAPER_LEVEL_U8,
+                    255
+                ])
+            );
+            assert_eq!(*rendered.image.get_pixel(1, 1), Rgba([238, 238, 238, 255]));
+            let blue = rendered.image.get_pixel(2, 1).0;
+            assert!(blue[2] > blue[1] && blue[1] > blue[0]);
+            let red = rendered.image.get_pixel(3, 1).0;
+            assert!(red[0] > red[1] && red[0] > red[2]);
+        }
+
+        // Toggling off restores the exact original pixels without re-rasterising.
+        sync_cache_dark_mode(&mut cache, false);
+        {
+            let rendered = cache
+                .pages
+                .get(&key)
+                .ok_or_else(|| anyhow::anyhow!("missing cached page"))?;
+            assert_eq!(*rendered.image.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
+            assert_eq!(*rendered.image.get_pixel(1, 1), Rgba([0, 0, 0, 255]));
+            assert_eq!(*rendered.image.get_pixel(2, 1), Rgba([31, 119, 180, 255]));
+            assert_eq!(*rendered.image.get_pixel(3, 1), Rgba([214, 39, 40, 255]));
+        }
+
         Ok(())
     }
 }

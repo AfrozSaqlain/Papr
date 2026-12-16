@@ -397,6 +397,8 @@ pub enum GeneralTabFocus {
     DefaultProjectCompiler,
     /// `transparent_background` toggle.
     TransparentBackground,
+    /// `pdf_dark_mode` toggle.
+    PdfDarkMode,
     /// `enabled_plugins` toggle list.
     EnabledPlugins,
 }
@@ -447,6 +449,7 @@ pub struct SyncSettingsEditing {
 }
 
 /// Staged (in-memory) settings being edited in the modal.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct SettingsModalState {
     /// Whether focus is currently on the tab bar header.
@@ -478,6 +481,8 @@ pub struct SettingsModalState {
     pub default_project_compiler: String,
     /// Staged `transparent_background` value.
     pub transparent_background: bool,
+    /// Staged `pdf_dark_mode` value.
+    pub pdf_dark_mode: bool,
     /// Focus within the General tab.
     pub general_focus: GeneralTabFocus,
     // --- Paths tab ---
@@ -546,6 +551,7 @@ impl Default for SettingsModalState {
             enabled_plugins: Vec::new(),
             default_project_compiler: String::new(),
             transparent_background: false,
+            pdf_dark_mode: false,
             general_focus: GeneralTabFocus::default(),
             library_entries: Vec::new(),
             library_selected: 0,
@@ -1185,6 +1191,7 @@ pub struct AppWorkspaceState {
     pub(crate) pdf_viewer_scroll_ratio: f64,
     pub(crate) pdf_viewer_saved_scroll_ratio: f64,
     pub(crate) pdf_annotation_tool: PdfAnnotationTool,
+    pub(crate) pdf_dark_mode: bool,
 }
 
 impl Default for AppWorkspaceState {
@@ -1240,6 +1247,7 @@ impl Default for AppWorkspaceState {
             pdf_viewer_scroll_ratio: 0.0,
             pdf_viewer_saved_scroll_ratio: 0.0,
             pdf_annotation_tool: PdfAnnotationTool::None,
+            pdf_dark_mode: false,
         }
     }
 }

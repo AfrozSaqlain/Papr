@@ -252,6 +252,7 @@ fn initial_app(config: &Config, theme: &Theme, dashboard: papr_core::ResearchDas
         ..App::default()
     };
     app.pdf_viewer = config.pdf_viewer.clone().unwrap_or_else(default_pdf_viewer);
+    app.pdf_dark_mode = config.pdf_dark_mode;
     settings_modal::open_settings_modal(&mut app, config, &theme.name);
     app
 }
@@ -665,6 +666,7 @@ enum UiAction {
     SavePdfHighlights {
         page: usize,
     },
+    SetPdfDarkMode(bool),
     CloseProject,
     RetryDownload {
         id: String,
@@ -2967,6 +2969,7 @@ fn process_page_change(
     app.workspace_query.clear();
     app.workspace_query_cursor = 0;
     if *last_page == Some(Page::Settings) {
+        app.settings_modal.pdf_dark_mode = runtime.config.pdf_dark_mode;
         let original = app.settings_modal.original_theme.clone();
         let is_transparent = theme.background == ratatui::style::Color::Reset;
         if !original.is_empty()
@@ -3304,6 +3307,7 @@ async fn apply_ui_action(
         | UiAction::MoveQueueItemDown(_)
         | UiAction::ClosePdf
         | UiAction::SavePdfHighlights { .. }
+        | UiAction::SetPdfDarkMode(_)
         | UiAction::OpenCollection(_)
         | UiAction::OpenAuthor(_)
         | UiAction::OpenDownload(_)
@@ -3862,6 +3866,17 @@ fn apply_library_navigation_action(
                     page,
                     &strokes,
                 )?;
+            }
+        }
+        UiAction::SetPdfDarkMode(enabled) => {
+            runtime.config.pdf_dark_mode = enabled;
+            app.pdf_dark_mode = enabled;
+            app.settings_modal.pdf_dark_mode = enabled;
+            if let Ok(toml_str) = toml::to_string_pretty(&runtime.config)
+                && std::fs::write(&runtime.config_file, &toml_str).is_ok()
+                && !app.overlay_flags.config_editor_focused
+            {
+                reset_config_editor_buffer(app, toml_str);
             }
         }
         UiAction::OpenCollection(id) => open_collection(&runtime.database, app, id)?,
@@ -5861,6 +5876,20 @@ fn handle_selected_paper_shortcut(app: &mut App, key: KeyEvent) -> KeyHandling {
     KeyHandling::Handled(Some(Box::new(action)))
 }
 
+fn toggle_pdf_dark_mode(app: &mut App) -> UiAction {
+    app.pdf_dark_mode = !app.pdf_dark_mode;
+    app.settings_modal.pdf_dark_mode = app.pdf_dark_mode;
+    app.toast = Some(
+        if app.pdf_dark_mode {
+            "PDF dark mode enabled."
+        } else {
+            "PDF dark mode disabled."
+        }
+        .to_owned(),
+    );
+    UiAction::SetPdfDarkMode(app.pdf_dark_mode)
+}
+
 fn handle_pdf_viewer_key(app: &mut App, key: KeyEvent) -> Option<UiAction> {
     if key.code == KeyCode::Char('?') {
         app.dispatch(Command::ToggleHelp);
@@ -5870,6 +5899,14 @@ fn handle_pdf_viewer_key(app: &mut App, key: KeyEvent) -> Option<UiAction> {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') if key.kind == KeyEventKind::Press => {
             Some(UiAction::ClosePdf)
+        }
+        KeyCode::Char('d')
+            if key.kind == KeyEventKind::Press
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            Some(toggle_pdf_dark_mode(app))
         }
         KeyCode::Char('p') if key.kind == KeyEventKind::Press => {
             let saved = app
@@ -6480,7 +6517,7 @@ fn handle_project_workspace_pane_key(app: &mut App, key: KeyEvent) -> Option<UiA
             _ => {}
         },
         ProjectPane::Build => handle_project_build_key(app, key),
-        ProjectPane::Preview => handle_project_preview_key(app, key),
+        ProjectPane::Preview => return handle_project_preview_key(app, key),
         ProjectPane::ProjectList | ProjectPane::Editor => {}
     }
     None
@@ -6624,11 +6661,18 @@ fn jump_to_project_diagnostic(app: &mut App) {
     app.project_pane = ProjectPane::Editor;
 }
 
-fn handle_project_preview_key(app: &mut App, key: KeyEvent) {
+fn handle_project_preview_key(app: &mut App, key: KeyEvent) -> Option<UiAction> {
     match key.code {
         KeyCode::Tab => {
             app.project_pane = ProjectPane::Build;
             app.project_view_flags.build_visible = true;
+        }
+        KeyCode::Char('d')
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            return Some(toggle_pdf_dark_mode(app));
         }
         KeyCode::Up | KeyCode::PageUp => {
             pdf_viewer::jump_to_page(app, app.pdf_viewer_page.saturating_sub(1));
@@ -6641,6 +6685,7 @@ fn handle_project_preview_key(app: &mut App, key: KeyEvent) {
         KeyCode::End => pdf_viewer::jump_to_page(app, app.pdf_viewer_total_pages.max(1)),
         _ => {}
     }
+    None
 }
 
 fn move_project_editor_page(app: &mut App, direction: isize) {
@@ -8709,6 +8754,7 @@ fn handle_settings_modal_key(
         SettingsKeyResult::ReturnToSidebar => {
             app.content_focused = false;
             app.settings_modal.transparent_background = runtime.config.transparent_background;
+            app.settings_modal.pdf_dark_mode = runtime.config.pdf_dark_mode;
             let original = app.settings_modal.original_theme.clone();
             let is_transparent = theme.background == ratatui::style::Color::Reset;
             if !original.is_empty()
@@ -8855,6 +8901,8 @@ fn apply_config_update(
         .default_project_compiler
         .clone_from(&config.default_project_compiler);
     app.settings_modal.transparent_background = config.transparent_background;
+    app.pdf_dark_mode = config.pdf_dark_mode;
+    app.settings_modal.pdf_dark_mode = config.pdf_dark_mode;
 
     Ok(())
 }
@@ -13193,5 +13241,40 @@ startxref\n\
         assert_eq!(app.pdf_annotation_tool, PdfAnnotationTool::Eraser);
         let _ = handle_key(&mut app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         assert_eq!(app.pdf_annotation_tool, PdfAnnotationTool::None);
+    }
+
+    #[test]
+    fn key_d_toggles_pdf_dark_mode_in_fullscreen_viewer_and_project_preview() {
+        let mut app = App::default();
+        app.mode = AppMode::PdfView;
+        assert!(!app.pdf_dark_mode);
+        assert!(!app.settings_modal.pdf_dark_mode);
+
+        // Toggle on and off in full-screen PDF viewer
+        let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(action, Some(UiAction::SetPdfDarkMode(true))));
+        assert!(app.pdf_dark_mode);
+        assert!(app.settings_modal.pdf_dark_mode);
+
+        let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(action, Some(UiAction::SetPdfDarkMode(false))));
+        assert!(!app.pdf_dark_mode);
+        assert!(!app.settings_modal.pdf_dark_mode);
+
+        // Toggle on and off when PDF Preview pane is active in Projects workspace
+        app.mode = AppMode::Normal;
+        app.page = Page::Projects;
+        app.content_focused = true;
+        app.active_project = Some(papr_core::projects::Project {
+            name: "demo".into(),
+            path: std::path::PathBuf::from("/tmp/demo"),
+            opened_at: 0,
+        });
+        app.project_pane = ProjectPane::Preview;
+
+        let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(action, Some(UiAction::SetPdfDarkMode(true))));
+        assert!(app.pdf_dark_mode);
+        assert!(app.settings_modal.pdf_dark_mode);
     }
 }

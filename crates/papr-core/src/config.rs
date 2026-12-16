@@ -82,6 +82,8 @@ pub struct Config {
     pub startup_page: String,
     /// Preferred external PDF viewer command.
     pub pdf_viewer: Option<String>,
+    /// Whether the internal PDF viewer renders pages in hue-preserving dark mode.
+    pub pdf_dark_mode: bool,
     /// Directories scanned for existing papers.
     pub library_folders: Vec<PathBuf>,
     /// Destination for downloaded papers.
@@ -140,6 +142,7 @@ impl Default for Config {
             transparent_background: false,
             startup_page: "dashboard".into(),
             pdf_viewer: None,
+            pdf_dark_mode: false,
             library_folders: Vec::new(),
             download_path: None,
             projects_directory: None,
@@ -243,6 +246,9 @@ startup_page = "dashboard"
 
 # Preferred external PDF viewer command.
 pdf_viewer = {pdf_viewer_str}
+
+# Render internal PDF viewer pages in hue-preserving dark mode.
+pdf_dark_mode = false
 
 # Directories scanned for existing papers.
 library_folders = [
@@ -401,6 +407,7 @@ mod tests {
         assert!(content.contains("transparent_background ="));
         assert!(content.contains("startup_page ="));
         assert!(content.contains("pdf_viewer ="));
+        assert!(content.contains("pdf_dark_mode ="));
         assert!(content.contains("library_folders ="));
         assert!(content.contains("download_path ="));
         assert!(content.contains("dashboard_keywords ="));
@@ -419,6 +426,8 @@ mod tests {
         assert_eq!(parsed.theme, config.theme);
         assert!(!config.transparent_background);
         assert!(!parsed.transparent_background);
+        assert!(!config.pdf_dark_mode);
+        assert!(!parsed.pdf_dark_mode);
         assert_eq!(parsed.startup_page, config.startup_page);
         assert_eq!(config.default_project_compiler, "typst");
         assert_eq!(parsed.default_project_compiler, "typst");

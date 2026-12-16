@@ -5147,7 +5147,11 @@ fn general_help_sections() -> Vec<HelpSection> {
         HelpSection {
             title: "INTERNAL PDF VIEWER",
             scope: &[],
-            entries: &[("Esc / q", "close internal viewer")],
+            entries: &[
+                ("d", "toggle PDF dark mode"),
+                ("p / e", "toggle highlight / eraser"),
+                ("Esc / q", "close internal viewer"),
+            ],
         },
         HelpSection {
             title: "CREDITS",
@@ -5219,7 +5223,7 @@ fn project_help_sections() -> Vec<HelpSection> {
                 ("Esc", "return to project list at root"),
                 ("Alt+1", "focus file tree"),
                 ("Alt+2", "focus editor"),
-                ("Alt+3", "focus PDF preview"),
+                ("Alt+3", "focus PDF preview (d: dark mode)"),
                 ("Alt+4", "focus compiler output"),
             ],
         },

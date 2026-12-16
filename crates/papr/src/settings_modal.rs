@@ -83,6 +83,7 @@ pub fn open_settings_modal(app: &mut App, config: &Config, current_theme_name: &
         .default_project_compiler
         .clone_from(&config.default_project_compiler);
     modal.transparent_background = config.transparent_background;
+    modal.pdf_dark_mode = config.pdf_dark_mode;
     modal.general_focus = GeneralTabFocus::StartupPage;
 
     // Paths tab
@@ -197,6 +198,7 @@ pub fn staged_config(modal: &SettingsModalState, options: &[String], _base: &Con
         transparent_background: modal.transparent_background,
         startup_page,
         pdf_viewer,
+        pdf_dark_mode: modal.pdf_dark_mode,
         library_folders,
         download_path,
         projects_directory,
@@ -302,6 +304,7 @@ pub fn handle_settings_key(app: &mut App, key: KeyEvent) -> SettingsKeyResult {
                 GeneralTabFocus::StartupPage
                     | GeneralTabFocus::DefaultProjectCompiler
                     | GeneralTabFocus::TransparentBackground
+                    | GeneralTabFocus::PdfDarkMode
             ));
 
     // Universal Left / Right Arrow tab cycling across all tabs (where not consumed by control):
@@ -531,6 +534,7 @@ fn handle_general_key(app: &mut App, key: KeyEvent) -> SettingsKeyResult {
         GeneralTabFocus::DashboardKeywords => handle_dashboard_keywords_key(app, key),
         GeneralTabFocus::DefaultProjectCompiler => handle_default_compiler_key(app, key),
         GeneralTabFocus::TransparentBackground => handle_transparent_background_key(app, key),
+        GeneralTabFocus::PdfDarkMode => handle_pdf_dark_mode_key(app, key),
         GeneralTabFocus::EnabledPlugins => handle_enabled_plugins_key(app, key),
     }
 }
@@ -685,7 +689,7 @@ fn handle_transparent_background_key(app: &mut App, key: KeyEvent) -> SettingsKe
             app.settings_modal.general_focus = GeneralTabFocus::DefaultProjectCompiler;
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            app.settings_modal.general_focus = GeneralTabFocus::EnabledPlugins;
+            app.settings_modal.general_focus = GeneralTabFocus::PdfDarkMode;
         }
         KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
             app.settings_modal.transparent_background = !app.settings_modal.transparent_background;
@@ -700,10 +704,31 @@ fn handle_transparent_background_key(app: &mut App, key: KeyEvent) -> SettingsKe
     SettingsKeyResult::Handled
 }
 
-fn handle_enabled_plugins_key(app: &mut App, key: KeyEvent) -> SettingsKeyResult {
+fn handle_pdf_dark_mode_key(app: &mut App, key: KeyEvent) -> SettingsKeyResult {
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => {
             app.settings_modal.general_focus = GeneralTabFocus::TransparentBackground;
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.settings_modal.general_focus = GeneralTabFocus::EnabledPlugins;
+        }
+        KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+            app.settings_modal.pdf_dark_mode = !app.settings_modal.pdf_dark_mode;
+        }
+        KeyCode::Char(' ') => {
+            app.settings_modal.pdf_dark_mode = !app.settings_modal.pdf_dark_mode;
+            return SettingsKeyResult::Apply;
+        }
+        KeyCode::Enter => return SettingsKeyResult::Apply,
+        _ => {}
+    }
+    SettingsKeyResult::Handled
+}
+
+fn handle_enabled_plugins_key(app: &mut App, key: KeyEvent) -> SettingsKeyResult {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.settings_modal.general_focus = GeneralTabFocus::PdfDarkMode;
         }
         KeyCode::Char(' ') => {
             if let Some(plugin) = app.plugins.get(app.settings_modal.plugins_selected) {
@@ -1806,44 +1831,76 @@ fn handle_keyword_entry_edit(app: &mut App, key: KeyEvent) -> SettingsKeyResult 
 
 fn render_general_tab(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
     let kw_count = app.settings_modal.keyword_entries.len();
+    let stacked_toggles = area.height >= 23;
+    let reserved_rows = if stacked_toggles { 16 } else { 13 };
     let kw_height = saturating_u16(kw_count)
         .saturating_add(2)
         .max(4)
-        .min(area.height.saturating_sub(13));
-
-    let chunks = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Length(kw_height),
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Min(3),
-    ])
-    .margin(1)
-    .split(area);
+        .min(area.height.saturating_sub(reserved_rows));
 
     let is_body_active = app.content_focused && !app.settings_modal.tab_bar_focused;
     let startup_focused =
         is_body_active && app.settings_modal.general_focus == GeneralTabFocus::StartupPage;
-    render_startup_page_setting(frame, chunks[0], app, startup_focused, theme);
     let viewer_focused =
         is_body_active && app.settings_modal.general_focus == GeneralTabFocus::PdfViewer;
-    render_pdf_viewer_setting(frame, chunks[1], app, viewer_focused, theme);
-
-    // dashboard_keywords
     let keywords_focused =
         is_body_active && app.settings_modal.general_focus == GeneralTabFocus::DashboardKeywords;
-    render_dashboard_keywords(frame, chunks[2], app, keywords_focused, theme);
-
-    // default_project_compiler
     let compiler_focused = is_body_active
         && app.settings_modal.general_focus == GeneralTabFocus::DefaultProjectCompiler;
-    render_default_compiler_setting(frame, chunks[3], app, compiler_focused, theme);
-
-    // transparent_background
     let transparent_focused = is_body_active
         && app.settings_modal.general_focus == GeneralTabFocus::TransparentBackground;
-    render_transparent_background_setting(frame, chunks[4], app, transparent_focused, theme);
+    let pdf_dark_focused =
+        is_body_active && app.settings_modal.general_focus == GeneralTabFocus::PdfDarkMode;
+
+    let plugins_area = if stacked_toggles {
+        let chunks = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(kw_height),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(3),
+        ])
+        .margin(1)
+        .split(area);
+
+        render_startup_page_setting(frame, chunks[0], app, startup_focused, theme);
+        render_pdf_viewer_setting(frame, chunks[1], app, viewer_focused, theme);
+        render_dashboard_keywords(frame, chunks[2], app, keywords_focused, theme);
+        render_default_compiler_setting(frame, chunks[3], app, compiler_focused, theme);
+        render_transparent_background_setting(frame, chunks[4], app, transparent_focused, theme);
+        render_pdf_dark_mode_setting(frame, chunks[5], app, pdf_dark_focused, false, theme);
+        chunks[6]
+    } else {
+        let chunks = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(kw_height),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(3),
+        ])
+        .margin(1)
+        .split(area);
+        let toggle_cols =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(chunks[4]);
+
+        render_startup_page_setting(frame, chunks[0], app, startup_focused, theme);
+        render_pdf_viewer_setting(frame, chunks[1], app, viewer_focused, theme);
+        render_dashboard_keywords(frame, chunks[2], app, keywords_focused, theme);
+        render_default_compiler_setting(frame, chunks[3], app, compiler_focused, theme);
+        render_transparent_background_setting(
+            frame,
+            toggle_cols[0],
+            app,
+            transparent_focused,
+            theme,
+        );
+        render_pdf_dark_mode_setting(frame, toggle_cols[1], app, pdf_dark_focused, true, theme);
+        chunks[5]
+    };
 
     // enabled_plugins
     let plugins_focused =
@@ -1868,7 +1925,7 @@ fn render_general_tab(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &
             plugins_focused,
             theme,
         )),
-        chunks[5],
+        plugins_area,
     );
 }
 
@@ -1911,16 +1968,43 @@ fn render_transparent_background_setting(
         "Disabled"
     };
     let transparent_text = format!(" ◄  {transparent_label}  ► ");
+    let title = if area.width < 52 {
+        " Transparent BG (◄/► or Space) "
+    } else {
+        " Transparent Background (◄/► or Space to toggle) "
+    };
     frame.render_widget(
         Paragraph::new(Line::styled(
             transparent_text,
             setting_value_style(focused, theme),
         ))
-        .block(focused_block(
-            " Transparent Background (◄/► or Space to toggle) ",
-            focused,
-            theme,
-        )),
+        .block(focused_block(title, focused, theme)),
+        area,
+    );
+}
+
+fn render_pdf_dark_mode_setting(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    focused: bool,
+    compact: bool,
+    theme: &Theme,
+) {
+    let dark_label = if app.settings_modal.pdf_dark_mode {
+        "Enabled"
+    } else {
+        "Disabled"
+    };
+    let dark_text = format!(" ◄  {dark_label}  ► ");
+    let title = if compact || area.width < 52 {
+        " PDF Dark Mode (◄/► or Space) "
+    } else {
+        " Internal PDF Dark Mode (◄/► or Space to toggle) "
+    };
+    frame.render_widget(
+        Paragraph::new(Line::styled(dark_text, setting_value_style(focused, theme)))
+            .block(focused_block(title, focused, theme)),
         area,
     );
 }
@@ -3161,5 +3245,51 @@ mod tests {
         let res = handle_settings_key(&mut app, key_space);
         assert!(matches!(res, SettingsKeyResult::Apply));
         assert!(!app.settings_modal.transparent_background);
+    }
+
+    #[test]
+    fn test_pdf_dark_mode_toggle_navigation_and_staging() {
+        let mut app = App::default();
+        app.settings_modal.tab = SettingsTab::General;
+        app.settings_modal.tab_bar_focused = false;
+        app.settings_modal.general_focus = GeneralTabFocus::TransparentBackground;
+        assert!(!app.settings_modal.pdf_dark_mode);
+
+        // Down from TransparentBackground focuses PdfDarkMode
+        let _ = handle_settings_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings_modal.general_focus,
+            GeneralTabFocus::PdfDarkMode
+        );
+
+        // Right arrow toggles staged pdf_dark_mode without switching tabs
+        let res = handle_settings_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(matches!(res, SettingsKeyResult::Handled));
+        assert_eq!(app.settings_modal.tab, SettingsTab::General);
+        assert!(app.settings_modal.pdf_dark_mode);
+
+        let base = Config::default();
+        let staged = staged_config(&app.settings_modal, &app.startup_page_options, &base);
+        assert!(staged.pdf_dark_mode);
+
+        // Space toggles and immediately returns Apply
+        let res = handle_settings_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert!(matches!(res, SettingsKeyResult::Apply));
+        assert!(!app.settings_modal.pdf_dark_mode);
+
+        // Down moves to EnabledPlugins, Up returns to PdfDarkMode
+        let _ = handle_settings_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings_modal.general_focus,
+            GeneralTabFocus::EnabledPlugins
+        );
+        let _ = handle_settings_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings_modal.general_focus,
+            GeneralTabFocus::PdfDarkMode
+        );
     }
 }
