@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-16
+
+### Added
+- **PDF Dark Mode**: The internal PDF viewer can now render pages in a dark theme that keeps colors intact (blue curves stay blue, red stays red). Press `d` in the full-screen viewer or the Projects PDF preview to toggle it, or use the new *Internal PDF Dark Mode* switch in Settings → General (`pdf_dark_mode` in `config.toml`). Toggling is instant and does not re-render the PDF.
+
+### Fixed
+- **Blank PDF Areas While Scrolling**: Fixed parts of a PDF disappearing while scrolling in the internal viewer. The terminal was silently dropping page images once its image memory filled up. Papr now uploads pages in tiles and keeps terminal image memory under 200 MiB, with the same smooth scrolling.
+
 ## [0.1.3]
 
 ### Added
