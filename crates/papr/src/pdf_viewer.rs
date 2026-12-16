@@ -119,9 +119,23 @@ struct RenderedPage {
 // render jobs for an old on-disk PDF from repopulating a freshly invalidated
 // cache entry after a live LaTeX rebuild.
 type PageKey = (PathBuf, u64, usize, u32, u32);
+/// Identifies one horizontal strip `(page_key, tile_index)` uploaded to the
+/// terminal in continuous scrolling mode.
+type TileKey = (PageKey, u32);
+
+/// Maximum height (in pixels) of a single continuous-mode Kitty image tile.
+/// Splitting tall Retina pages into bands keeps terminal VRAM small while
+/// allowing neighbor tiles across page seams to prefetch in ~1 ms.
+const CONTINUOUS_TILE_MAX_H: u32 = 2048;
+
+/// Conservative cap (200 MiB of uncompressed RGBA texture data) on images kept
+/// resident inside the terminal, staying well below Kitty/Ghostty's 320 MiB
+/// default quota so the terminal never silently evicts an active image ID.
+const MAX_TERMINAL_RGBA_BYTES: usize = 200 * 1024 * 1024;
 
 /// Identifies the currently displayed crop.  When this is unchanged between
 /// frames we skip ALL encoding work and only re-draw the unicode placeholders.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(PartialEq, Clone)]
 struct CropKey {
     path_fp: u64,
@@ -135,6 +149,9 @@ struct CropKey {
     page_fit: bool,
     transparent_padding: bool,
     dark_mode: bool,
+    /// Records whether the stitched following page was available when a seam
+    /// crop was encoded, so arrival of `next_page_data` triggers a re-encode.
+    has_next_page: bool,
 }
 
 /// The result of one encode pass: the Kitty escape string that uploads the
@@ -178,6 +195,7 @@ struct LastViewerGeometry {
 }
 
 /// Everything that lives inside the global singleton lock.
+#[allow(clippy::struct_excessive_bools)]
 struct PageCache {
     picker: Option<Picker>,
     pages: HashMap<PageKey, RenderedPage>,
@@ -227,8 +245,9 @@ struct PageCache {
     page_gap: f64,
     /// Height estimate for pages that have not been rasterised yet.
     default_page_h: f64,
-    /// Whole-page Kitty images, one per rendered page.
-    uploads: HashMap<PageKey, KittyUpload>,
+    /// Horizontal tile Kitty images `(PageKey, tile_idx)` currently preparing,
+    /// ready, or resident in the terminal.
+    uploads: HashMap<TileKey, KittyUpload>,
     /// Kitty image IDs that currently have an on-screen placement.
     placed: HashSet<u32>,
     /// Graphics commands to write after the next Ratatui draw.
@@ -241,6 +260,8 @@ struct PageCache {
     continuous_pending: bool,
     /// Last page intersecting the viewport during the previous draw.
     visible_last_page: usize,
+    /// True when the latest scroll input moved forward (down) in the document.
+    scrolling_forward: bool,
 
     // ── Highlights & annotations ─────────────────────────────────────────
     highlights: HashMap<(PathBuf, usize), Vec<PdfHighlightStroke>>,
@@ -250,24 +271,29 @@ struct PageCache {
     dark_mode: bool,
 }
 
-/// Lifecycle of a whole-page Kitty image used by continuous scrolling.
+/// Lifecycle of a horizontal page-tile Kitty image used by continuous scrolling.
 enum KittyUpload {
     /// Pixel data is being converted / written on a helper thread.
-    Preparing { id: u32 },
+    Preparing { id: u32, rgba_bytes: usize },
     /// The transmit command is ready to be written to the terminal.
     Ready {
         id: u32,
         command: String,
         file: Option<PathBuf>,
+        rgba_bytes: usize,
     },
     /// The terminal owns the image; only placements are sent from now on.
-    Uploaded { id: u32, file: Option<PathBuf> },
+    Uploaded {
+        id: u32,
+        file: Option<PathBuf>,
+        rgba_bytes: usize,
+    },
 }
 
 impl KittyUpload {
     fn id(&self) -> u32 {
         match self {
-            Self::Preparing { id } | Self::Ready { id, .. } | Self::Uploaded { id, .. } => *id,
+            Self::Preparing { id, .. } | Self::Ready { id, .. } | Self::Uploaded { id, .. } => *id,
         }
     }
 
@@ -275,6 +301,14 @@ impl KittyUpload {
         match self {
             Self::Preparing { .. } => None,
             Self::Ready { file, .. } | Self::Uploaded { file, .. } => file.as_ref(),
+        }
+    }
+
+    fn rgba_bytes(&self) -> usize {
+        match self {
+            Self::Preparing { rgba_bytes, .. }
+            | Self::Ready { rgba_bytes, .. }
+            | Self::Uploaded { rgba_bytes, .. } => *rgba_bytes,
         }
     }
 }
@@ -315,6 +349,7 @@ impl PageCache {
             continuous_drawn: false,
             continuous_pending: false,
             visible_last_page: 0,
+            scrolling_forward: true,
             highlights: HashMap::new(),
             active_stroke: None,
             last_eraser_pos: None,
@@ -357,8 +392,8 @@ fn cancel_render_jobs(g: &mut PageCache, mut should_cancel: impl FnMut(&PageKey)
 }
 
 /// Free the terminal-side image data (and any transfer file) of every
-/// whole-page upload matching `should_drop`.
-fn drop_uploads(g: &mut PageCache, mut should_drop: impl FnMut(&PageKey) -> bool) {
+/// tile upload matching `should_drop`.
+fn drop_uploads(g: &mut PageCache, mut should_drop: impl FnMut(&TileKey) -> bool) {
     let keys = g
         .uploads
         .keys()
@@ -423,8 +458,9 @@ pub fn reset_for_new_document_at_page_with_scroll(
             .or_default();
         g.page_counts.retain(|(path, _), _| path == new_path);
         g.page_count_in_flight.retain(|(path, _)| path == new_path);
-        drop_uploads(&mut g, |(path, _, _, _, _)| path.as_path() != new_path);
+        drop_uploads(&mut g, |((path, _, _, _, _), _)| path.as_path() != new_path);
         g.visible_last_page = 0;
+        g.scrolling_forward = true;
         let new_fp = path_fingerprint(new_path);
         if let Some((resident_fp, image_id)) = g.resident_kitty_image
             && resident_fp != new_fp
@@ -465,7 +501,7 @@ pub fn invalidate_document(path: &Path) {
         g.document_widths.remove(path);
         g.page_counts.retain(|(cached, _), _| cached != path);
         g.page_count_in_flight.retain(|(cached, _)| cached != path);
-        drop_uploads(&mut g, |(cached, _, _, _, _)| cached.as_path() == path);
+        drop_uploads(&mut g, |((cached, _, _, _, _), _)| cached.as_path() == path);
         g.last_crop_key = None;
         g.last_encoded = None;
     }
@@ -491,7 +527,7 @@ pub fn release_document(path: &Path) {
         g.document_widths.remove(path);
         g.page_counts.retain(|(cached, _), _| cached != path);
         g.page_count_in_flight.retain(|(cached, _)| cached != path);
-        drop_uploads(&mut g, |(cached, _, _, _, _)| cached.as_path() == path);
+        drop_uploads(&mut g, |((cached, _, _, _, _), _)| cached.as_path() == path);
         let mut retained_temp_files = Vec::with_capacity(g.temp_files.len());
         for (document, file) in g.temp_files.drain(..) {
             if document == path {
@@ -522,7 +558,8 @@ pub fn release_document(path: &Path) {
         {
             g.document_generations.remove(path);
         }
-        g.highlights.retain(|(cached, _), _| cached.as_path() != path);
+        g.highlights
+            .retain(|(cached, _), _| cached.as_path() != path);
         if g.active_stroke
             .as_ref()
             .is_some_and(|(cached, _, _)| cached.as_path() == path)
@@ -1254,26 +1291,56 @@ fn kitty_file_transfer_enabled() -> bool {
     })
 }
 
-fn rgba_to_rgb(image: &RgbaImage) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(image.as_raw().len() / 4 * 3);
-    for pixel in image.as_raw().as_chunks::<4>().0 {
+fn tile_geometry(page_h: u32, tile_idx: u32) -> Option<(u32, u32)> {
+    let start_y = tile_idx.checked_mul(CONTINUOUS_TILE_MAX_H)?;
+    if start_y >= page_h {
+        return None;
+    }
+    let tile_h = (page_h - start_y).min(CONTINUOUS_TILE_MAX_H);
+    (tile_h > 0).then_some((start_y, tile_h))
+}
+
+fn tile_count_for_height(page_h: u32) -> u32 {
+    page_h.div_ceil(CONTINUOUS_TILE_MAX_H).max(1)
+}
+
+fn tile_rgba_bytes(width: u32, tile_h: u32) -> usize {
+    (width as usize)
+        .saturating_mul(tile_h as usize)
+        .saturating_mul(4)
+}
+
+fn rgba_slice_to_rgb(image: &RgbaImage, start_y: u32, tile_h: u32) -> Vec<u8> {
+    let width = image.width() as usize;
+    let row_rgba = width.saturating_mul(4);
+    let raw = image.as_raw();
+    let start = (start_y as usize).saturating_mul(row_rgba).min(raw.len());
+    let end = start
+        .saturating_add((tile_h as usize).saturating_mul(row_rgba))
+        .min(raw.len());
+    let slice = &raw[start..end];
+    let mut rgb = Vec::with_capacity(slice.len() / 4 * 3);
+    for pixel in slice.as_chunks::<4>().0 {
         rgb.extend_from_slice(&pixel[..3]);
     }
     rgb
 }
 
-/// Convert a cached page to RGB and build its upload command off the draw
-/// thread. The result is discarded if the upload was dropped meanwhile.
+/// Convert one horizontal page tile to RGB and build its upload command off the
+/// draw thread. The result is discarded if the tile was evicted meanwhile.
 fn spawn_upload_preparation(
     cache: Arc<Mutex<PageCache>>,
-    key: PageKey,
+    key: TileKey,
     id: u32,
     image: Arc<RgbaImage>,
+    start_y: u32,
+    tile_h: u32,
     use_file: bool,
 ) {
     thread::spawn(move || {
-        let (width, height) = image.dimensions();
-        let rgb = rgba_to_rgb(&image);
+        let width = image.width();
+        let rgba_bytes = tile_rgba_bytes(width, tile_h);
+        let rgb = rgba_slice_to_rgb(&image, start_y, tile_h);
         drop(image);
         let mut file = None;
         let command = if use_file {
@@ -1282,15 +1349,15 @@ fn spawn_upload_preparation(
                 std::process::id()
             ));
             if std::fs::write(&path, &rgb).is_ok() {
-                let command = kitty_upload_file(&path, id, width, height);
+                let command = kitty_upload_file(&path, id, width, tile_h);
                 file = Some(path);
                 command
             } else {
                 let _ = std::fs::remove_file(&path);
-                kitty_upload_direct(&rgb, id, width, height)
+                kitty_upload_direct(&rgb, id, width, tile_h)
             }
         } else {
-            kitty_upload_direct(&rgb, id, width, height)
+            kitty_upload_direct(&rgb, id, width, tile_h)
         };
         drop(rgb);
 
@@ -1302,14 +1369,21 @@ fn spawn_upload_preparation(
         };
         let still_wanted = matches!(
             g.uploads.get(&key),
-            Some(KittyUpload::Preparing { id: pending }) if *pending == id
+            Some(KittyUpload::Preparing { id: pending, .. }) if *pending == id
         );
         if still_wanted {
             if let Some(path) = &file {
-                g.temp_files.push((key.0.clone(), path.clone()));
+                g.temp_files.push((key.0.0.clone(), path.clone()));
             }
-            g.uploads
-                .insert(key, KittyUpload::Ready { id, command, file });
+            g.uploads.insert(
+                key,
+                KittyUpload::Ready {
+                    id,
+                    command,
+                    file,
+                    rgba_bytes,
+                },
+            );
         } else if let Some(path) = file {
             let _ = std::fs::remove_file(path);
         }
@@ -1852,6 +1926,8 @@ fn draw_cropped(
 
     // Build the crop key for this frame
     let transparent_padding = app.settings_modal.transparent_background && view.is_kitty;
+    let needs_next_page =
+        !page_fit && scroll_px + pixel_h > page_h && view.current_page < app.pdf_viewer_total_pages;
     let crop_key = CropKey {
         path_fp: path_fingerprint(pdf_path),
         page: view.current_page,
@@ -1862,6 +1938,7 @@ fn draw_cropped(
         page_fit,
         transparent_padding,
         dark_mode: app.pdf_dark_mode,
+        has_next_page: !needs_next_page || view.next_page_data.is_some(),
     };
 
     let needs_encode = view.last_crop_key.as_ref() != Some(&crop_key);
@@ -1925,12 +2002,208 @@ fn request_visible_pages(pdf_path: &Path, current: usize, total: usize, pixel_w:
     }
 }
 
+/// A candidate horizontal tile considered for terminal upload residency.
+#[derive(Debug, Clone)]
+struct DesiredTile {
+    key: TileKey,
+    start_y: u32,
+    tile_h: u32,
+    rgba_bytes: usize,
+    visible: bool,
+    /// Pixel distance from the visible `[0, viewport_h)` interval (`0` if visible).
+    distance_px: i64,
+    /// True if the tile lies at or below the top of the viewport (forward direction).
+    forward: bool,
+}
+
+struct TilePlanContext<'a> {
+    pdf_path: &'a Path,
+    generation: u64,
+    pixel_w: u32,
+    viewport_h: i64,
+    gap: i64,
+    slots: &'a [PageSlot],
+    last_page: usize,
+    scrolling_forward: bool,
+    budget_bytes: usize,
+}
+
+/// Collect and budget the horizontal tiles that should live in the terminal's
+/// image cache for the current viewport. Visible tiles are always kept; nearby
+/// off-screen tiles within one viewport above/below are kept up to `budget_bytes`.
+fn plan_continuous_tiles(
+    ctx: &TilePlanContext<'_>,
+    page_height: impl Fn(usize) -> Option<u32>,
+) -> Vec<DesiredTile> {
+    let prefetch_px = ctx.viewport_h.max(i64::from(CONTINUOUS_TILE_MAX_H));
+    let window_top = -prefetch_px;
+    let window_bottom = ctx.viewport_h.saturating_add(prefetch_px);
+    let mut candidates = Vec::new();
+
+    let mut push_page_tiles = |page: usize, page_top: i64, page_h: u32| {
+        if page_h == 0 {
+            return;
+        }
+        let page_key = (
+            ctx.pdf_path.to_path_buf(),
+            ctx.generation,
+            page,
+            DPI,
+            ctx.pixel_w,
+        );
+        let tile_count = tile_count_for_height(page_h);
+        for tile_idx in 0..tile_count {
+            let Some((start_y, tile_h)) = tile_geometry(page_h, tile_idx) else {
+                continue;
+            };
+            let tile_top = page_top.saturating_add(i64::from(start_y));
+            let tile_bottom = tile_top.saturating_add(i64::from(tile_h));
+            if tile_bottom <= window_top || tile_top >= window_bottom {
+                continue;
+            }
+            let visible = tile_bottom > 0 && tile_top < ctx.viewport_h;
+            let distance_px = if visible {
+                0
+            } else if tile_bottom <= 0 {
+                -tile_bottom
+            } else {
+                tile_top - ctx.viewport_h
+            };
+            candidates.push(DesiredTile {
+                key: (page_key.clone(), tile_idx),
+                start_y,
+                tile_h,
+                rgba_bytes: tile_rgba_bytes(ctx.pixel_w, tile_h),
+                visible,
+                distance_px,
+                forward: tile_top >= 0,
+            });
+        }
+    };
+
+    for slot in ctx.slots {
+        if slot.rendered
+            && let Some(page_h) = page_height(slot.page)
+        {
+            push_page_tiles(slot.page, slot.top, page_h);
+        }
+    }
+
+    if let Some(first) = ctx.slots.first()
+        && first.page > 1
+    {
+        let prev_page = first.page - 1;
+        if let Some(prev_h) = page_height(prev_page) {
+            let prev_top = first
+                .top
+                .saturating_sub(ctx.gap)
+                .saturating_sub(i64::from(prev_h));
+            push_page_tiles(prev_page, prev_top, prev_h);
+        }
+    }
+
+    if let Some(last) = ctx.slots.last()
+        && last.page < ctx.last_page
+    {
+        let next_page = last.page + 1;
+        if let Some(next_h) = page_height(next_page) {
+            let next_top = last.top.saturating_add(last.height).saturating_add(ctx.gap);
+            push_page_tiles(next_page, next_top, next_h);
+        }
+    }
+
+    candidates.sort_by_key(|tile| {
+        let dir_penalty = u8::from(tile.forward != ctx.scrolling_forward);
+        (!tile.visible, tile.distance_px, dir_penalty)
+    });
+
+    let mut used_bytes = 0usize;
+    let mut selected = Vec::with_capacity(candidates.len());
+    for tile in candidates {
+        if tile.visible || used_bytes.saturating_add(tile.rgba_bytes) <= ctx.budget_bytes {
+            used_bytes = used_bytes.saturating_add(tile.rgba_bytes);
+            selected.push(tile);
+        }
+    }
+    selected
+}
+
+/// Emit Kitty placement commands for every visible resident tile in `slots` and
+/// return the slots that still need a loading indicator.
+fn place_continuous_slots<'a>(
+    g: &mut PageCache,
+    ctx: &'a TilePlanContext<'a>,
+    pdf_area: Rect,
+    font_h: u32,
+) -> Vec<&'a PageSlot> {
+    let mut output = String::new();
+    let mut placed = HashSet::new();
+    let mut loading = Vec::new();
+    let mut any_tile_pending = false;
+    for slot in ctx.slots {
+        let page_key = (
+            ctx.pdf_path.to_path_buf(),
+            ctx.generation,
+            slot.page,
+            DPI,
+            ctx.pixel_w,
+        );
+        let Some(page_h) = g
+            .pages
+            .get(&page_key)
+            .map(|rendered| rendered.pixel_h)
+            .filter(|_| slot.rendered)
+        else {
+            loading.push(slot);
+            any_tile_pending = true;
+            continue;
+        };
+
+        let tile_count = tile_count_for_height(page_h);
+        let mut placed_any_for_slot = false;
+        let mut missing_any_for_slot = false;
+        for tile_idx in 0..tile_count {
+            let Some((start_y, tile_h)) = tile_geometry(page_h, tile_idx) else {
+                continue;
+            };
+            let tile_top = slot.top.saturating_add(i64::from(start_y));
+            let Some(placement) =
+                page_placement(tile_top, i64::from(tile_h), ctx.viewport_h, font_h)
+            else {
+                continue;
+            };
+            if let Some(KittyUpload::Uploaded { id, .. }) =
+                g.uploads.get(&(page_key.clone(), tile_idx))
+            {
+                output.push_str(&kitty_place_command(pdf_area, *id, ctx.pixel_w, &placement));
+                placed.insert(*id);
+                placed_any_for_slot = true;
+            } else {
+                missing_any_for_slot = true;
+            }
+        }
+        if missing_any_for_slot {
+            any_tile_pending = true;
+            if !placed_any_for_slot {
+                loading.push(slot);
+            }
+        }
+    }
+    for id in g.placed.difference(&placed) {
+        output.push_str(&kitty_delete_placements(*id));
+    }
+    g.placed = placed;
+    g.graphics_output.push_str(&output);
+    g.continuous_drawn = true;
+    g.continuous_pending = any_tile_pending;
+    loading
+}
+
 /// Draw the document as a continuous, pixel-scrolled strip of pages.
 ///
-/// Each rendered page is uploaded to the terminal once; every frame only
-/// emits placement commands (a few hundred bytes) selecting the visible
-/// window of each page. The commands are queued in `graphics_output` and
-/// written by [`flush_terminal_graphics`] after Ratatui's draw.
+/// Each rendered page is uploaded to the terminal in horizontal tiles while
+/// enforcing an explicit terminal VRAM budget; every frame only emits tiny
+/// placement commands selecting the visible window of each resident tile.
 fn draw_continuous(
     frame: &mut Frame<'_>,
     app: &mut App,
@@ -1953,15 +2226,27 @@ fn draw_continuous(
     let Ok(mut g) = cache_arc.lock() else {
         return;
     };
+    // Retire any leftover cropped-mode image so it never consumes part of the
+    // terminal's image storage quota during continuous scrolling.
+    if let Some((_, resident_id)) = g.resident_kitty_image.take() {
+        g.graphics_output.push_str(&kitty_delete_image(resident_id));
+    }
+    for id in std::mem::take(&mut g.pending_kitty_deletes) {
+        g.graphics_output.push_str(&kitty_delete_image(id));
+    }
+    g.last_crop_key = None;
+    g.last_encoded = None;
+
     let generation = *g.document_generations.get(pdf_path).unwrap_or(&0);
     let key_for = |page: usize| (pdf_path.to_path_buf(), generation, page, DPI, pixel_w);
+    let gap = g.page_gap.round().to_i64().unwrap_or(0);
     let last_page = app.pdf_viewer_total_pages.max(view.current_page).max(1);
     let slots = layout_continuous_pages(
         view.current_page,
         view.current_scroll_px,
         last_page,
         viewport_h,
-        g.page_gap.round().to_i64().unwrap_or(0),
+        gap,
         g.default_page_h.round().to_i64().unwrap_or(1000),
         |page| {
             g.pages
@@ -1971,43 +2256,19 @@ fn draw_continuous(
     );
     let last_visible = slots.last().map_or(view.current_page, |slot| slot.page);
     g.visible_last_page = last_visible;
-    sync_continuous_uploads(
-        &mut g,
-        &cache_arc,
+    let plan_ctx = TilePlanContext {
         pdf_path,
         generation,
         pixel_w,
-        view.current_page,
-        last_visible,
-    );
-
-    // Position the visible window of each resident page. Placements are
-    // re-issued every frame: they are tiny, and this also restores them
-    // after anything (e.g. a terminal clear) removed them.
-    let mut output = String::new();
-    let mut placed = HashSet::new();
-    let mut loading = Vec::new();
-    for slot in &slots {
-        let upload_id = match g.uploads.get(&key_for(slot.page)) {
-            Some(KittyUpload::Uploaded { id, .. }) if slot.rendered => Some(*id),
-            _ => None,
-        };
-        let Some(id) = upload_id else {
-            loading.push(slot);
-            continue;
-        };
-        if let Some(placement) = page_placement(slot.top, slot.height, viewport_h, font_h) {
-            output.push_str(&kitty_place_command(pdf_area, id, pixel_w, &placement));
-            placed.insert(id);
-        }
-    }
-    for id in g.placed.difference(&placed) {
-        output.push_str(&kitty_delete_placements(*id));
-    }
-    g.placed = placed;
-    g.graphics_output.push_str(&output);
-    g.continuous_drawn = true;
-    g.continuous_pending = !loading.is_empty();
+        viewport_h,
+        gap,
+        slots: &slots,
+        last_page,
+        scrolling_forward: g.scrolling_forward,
+        budget_bytes: MAX_TERMINAL_RGBA_BYTES,
+    };
+    sync_continuous_uploads(&mut g, &cache_arc, &plan_ctx);
+    let loading = place_continuous_slots(&mut g, &plan_ctx, pdf_area, font_h);
     let current_page_h = g
         .pages
         .get(&key_for(view.current_page))
@@ -2044,57 +2305,93 @@ fn draw_continuous(
 fn sync_continuous_uploads(
     g: &mut PageCache,
     cache_arc: &Arc<Mutex<PageCache>>,
-    pdf_path: &Path,
-    generation: u64,
-    pixel_w: u32,
-    first_visible: usize,
-    last_visible: usize,
+    ctx: &TilePlanContext<'_>,
 ) {
-    let key_for = |page: usize| (pdf_path.to_path_buf(), generation, page, DPI, pixel_w);
-    // Free terminal images whose page left the raster cache.
-    let evicted = g
-        .uploads
-        .keys()
-        .filter(|key| !g.pages.contains_key(*key))
-        .cloned()
-        .collect::<HashSet<_>>();
-    drop_uploads(g, |key| evicted.contains(key));
+    let desired = plan_continuous_tiles(ctx, |page| {
+        g.pages
+            .get(&(
+                ctx.pdf_path.to_path_buf(),
+                ctx.generation,
+                page,
+                DPI,
+                ctx.pixel_w,
+            ))
+            .map(|rendered| rendered.pixel_h)
+    });
+    let wanted_keys: HashSet<TileKey> = desired.iter().map(|tile| tile.key.clone()).collect();
 
-    // Prepare uploads for visible pages and their immediate neighbours, so a
-    // page is normally resident before it scrolls into view.
+    // Free off-screen or over-budget terminal tiles FIRST, while keeping the
+    // full rendered pages in `g.pages` RAM. Emitting `d=I` before any new `a=t`
+    // guarantees the terminal's storage quota never spikes past its cap.
+    drop_uploads(g, |tile_key| !wanted_keys.contains(tile_key));
+
     let use_file = kitty_file_transfer_enabled();
-    let mut wanted = (first_visible..=last_visible).collect::<Vec<_>>();
-    wanted.push(last_visible + 1);
-    wanted.extend(first_visible.checked_sub(1).filter(|page| *page >= 1));
-    for page in wanted {
-        let key = key_for(page);
-        if g.uploads.contains_key(&key) {
+    for tile in &desired {
+        if g.uploads.contains_key(&tile.key) {
             continue;
         }
         let Some(image) = g
             .pages
-            .get(&key)
+            .get(&tile.key.0)
             .map(|rendered| Arc::clone(&rendered.image))
         else {
             continue;
         };
         let id = g.next_kitty_id;
         g.next_kitty_id = g.next_kitty_id.wrapping_add(1).max(1);
-        g.uploads.insert(key.clone(), KittyUpload::Preparing { id });
-        spawn_upload_preparation(Arc::clone(cache_arc), key, id, image, use_file);
+        g.uploads.insert(
+            tile.key.clone(),
+            KittyUpload::Preparing {
+                id,
+                rgba_bytes: tile.rgba_bytes,
+            },
+        );
+        spawn_upload_preparation(
+            Arc::clone(cache_arc),
+            tile.key.clone(),
+            id,
+            image,
+            tile.start_y,
+            tile.tile_h,
+            use_file,
+        );
     }
 
-    // Transmit every prepared page (once).
-    let ready = g
+    // Transmit every prepared tile in priority order, checking the terminal
+    // byte budget so concurrent background preparations cannot overshoot it.
+    let mut resident_bytes: usize = g
         .uploads
-        .iter()
-        .filter(|(_, upload)| matches!(upload, KittyUpload::Ready { .. }))
-        .map(|(key, _)| key.clone())
-        .collect::<Vec<_>>();
-    for key in ready {
-        if let Some(KittyUpload::Ready { id, command, file }) = g.uploads.remove(&key) {
+        .values()
+        .filter(|u| matches!(u, KittyUpload::Uploaded { .. }))
+        .map(KittyUpload::rgba_bytes)
+        .sum();
+    for tile in &desired {
+        let is_ready = matches!(g.uploads.get(&tile.key), Some(KittyUpload::Ready { .. }));
+        if !is_ready {
+            continue;
+        }
+        if !tile.visible && resident_bytes.saturating_add(tile.rgba_bytes) > MAX_TERMINAL_RGBA_BYTES
+        {
+            drop_uploads(g, |k| k == &tile.key);
+            continue;
+        }
+        if let Some(KittyUpload::Ready {
+            id,
+            command,
+            file,
+            rgba_bytes,
+        }) = g.uploads.remove(&tile.key)
+        {
             g.graphics_output.push_str(&command);
-            g.uploads.insert(key, KittyUpload::Uploaded { id, file });
+            resident_bytes = resident_bytes.saturating_add(rgba_bytes);
+            g.uploads.insert(
+                tile.key.clone(),
+                KittyUpload::Uploaded {
+                    id,
+                    file,
+                    rgba_bytes,
+                },
+            );
         }
     }
 }
@@ -2779,29 +3076,67 @@ fn refresh_page_highlights(g: &mut PageCache, pdf_path: &Path, page: usize) {
         } else {
             None
         };
-        if let Some(image) = updated_image
-            && g.uploads.contains_key(&key)
-        {
-            drop_uploads(g, |k| k == &key);
-            let id = g.next_kitty_id;
-            g.next_kitty_id = g.next_kitty_id.wrapping_add(1).max(1);
-            let upload = make_kitty_upload_ready(pdf_path, id, &image, use_file, &mut g.temp_files);
-            g.uploads.insert(key, upload);
+        if let Some(image) = updated_image {
+            replace_resident_page_tiles(g, &key, &image, use_file);
         }
     }
     g.last_crop_key = None;
     g.last_encoded = None;
 }
 
-fn make_kitty_upload_ready(
+/// Immediately re-stage any resident (Ready/Uploaded) tiles of `page_key` so
+/// live highlight edits and dark-mode toggles swap atomically without flicker.
+fn replace_resident_page_tiles(
+    g: &mut PageCache,
+    page_key: &PageKey,
+    image: &RgbaImage,
+    use_file: bool,
+) {
+    let resident_tiles: Vec<u32> = g
+        .uploads
+        .iter()
+        .filter(|((k, _), upload)| {
+            k == page_key && !matches!(upload, KittyUpload::Preparing { .. })
+        })
+        .map(|((_, tile_idx), _)| *tile_idx)
+        .collect();
+    let has_any = g.uploads.keys().any(|(k, _)| k == page_key);
+    if !has_any {
+        return;
+    }
+    drop_uploads(g, |(k, _)| k == page_key);
+    let page_h = image.height();
+    for tile_idx in resident_tiles {
+        let Some((start_y, tile_h)) = tile_geometry(page_h, tile_idx) else {
+            continue;
+        };
+        let id = g.next_kitty_id;
+        g.next_kitty_id = g.next_kitty_id.wrapping_add(1).max(1);
+        let upload = make_kitty_tile_upload_ready(
+            &page_key.0,
+            id,
+            image,
+            start_y,
+            tile_h,
+            use_file,
+            &mut g.temp_files,
+        );
+        g.uploads.insert((page_key.clone(), tile_idx), upload);
+    }
+}
+
+fn make_kitty_tile_upload_ready(
     pdf_path: &Path,
     id: u32,
     image: &RgbaImage,
+    start_y: u32,
+    tile_h: u32,
     use_file: bool,
     temp_files: &mut Vec<(PathBuf, PathBuf)>,
 ) -> KittyUpload {
-    let (width, height) = image.dimensions();
-    let rgb = rgba_to_rgb(image);
+    let width = image.width();
+    let rgba_bytes = tile_rgba_bytes(width, tile_h);
+    let rgb = rgba_slice_to_rgb(image, start_y, tile_h);
     let mut file = None;
     let command = if use_file {
         let path = std::env::temp_dir().join(format!(
@@ -2809,18 +3144,23 @@ fn make_kitty_upload_ready(
             std::process::id()
         ));
         if std::fs::write(&path, &rgb).is_ok() {
-            let command = kitty_upload_file(&path, id, width, height);
+            let command = kitty_upload_file(&path, id, width, tile_h);
             temp_files.push((pdf_path.to_path_buf(), path.clone()));
             file = Some(path);
             command
         } else {
             let _ = std::fs::remove_file(&path);
-            kitty_upload_direct(&rgb, id, width, height)
+            kitty_upload_direct(&rgb, id, width, tile_h)
         }
     } else {
-        kitty_upload_direct(&rgb, id, width, height)
+        kitty_upload_direct(&rgb, id, width, tile_h)
     };
-    KittyUpload::Ready { id, command, file }
+    KittyUpload::Ready {
+        id,
+        command,
+        file,
+        rgba_bytes,
+    }
 }
 
 const DARK_PAPER_LEVEL: u32 = 26;
@@ -2858,19 +3198,8 @@ fn sync_cache_dark_mode(g: &mut PageCache, dark_mode: bool) {
         } else {
             None
         };
-        if let Some(image) = updated_image
-            && g.uploads.contains_key(&key)
-        {
-            let was_resident = !matches!(g.uploads.get(&key), Some(KittyUpload::Preparing { .. }));
-            let doc_path = key.0.clone();
-            drop_uploads(g, |k| k == &key);
-            if was_resident {
-                let id = g.next_kitty_id;
-                g.next_kitty_id = g.next_kitty_id.wrapping_add(1).max(1);
-                let upload =
-                    make_kitty_upload_ready(&doc_path, id, &image, use_file, &mut g.temp_files);
-                g.uploads.insert(key, upload);
-            }
+        if let Some(image) = updated_image {
+            replace_resident_page_tiles(g, &key, &image, use_file);
         }
     }
     g.last_crop_key = None;
@@ -2956,12 +3285,8 @@ fn composite_page_highlights(
         if stroke.is_empty() {
             continue;
         }
-        let to_px = |(nx, ny): (f32, f32)| {
-            (
-                nx.clamp(0.0, 1.0) * limit_x,
-                ny.clamp(0.0, 1.0) * limit_y,
-            )
-        };
+        let to_px =
+            |(nx, ny): (f32, f32)| (nx.clamp(0.0, 1.0) * limit_x, ny.clamp(0.0, 1.0) * limit_y);
         if stroke.len() == 1 {
             let p = to_px(stroke[0]);
             rasterize_highlight_segment(
@@ -3108,9 +3433,20 @@ pub fn is_current_page_cached(app: &App) -> bool {
         && let Ok(g) = arc.lock()
     {
         let generation = *g.document_generations.get(pdf_path).unwrap_or(&0);
-        return g.pages.keys().any(|(p, doc_generation, pg, d, _)| {
-            p == pdf_path && *doc_generation == generation && *pg == page && *d == dpi
-        });
+        let has_page = |target_page: usize| {
+            g.pages.keys().any(|(p, doc_generation, pg, d, _)| {
+                p == pdf_path && *doc_generation == generation && *pg == target_page && *d == dpi
+            })
+        };
+        if !has_page(page) {
+            return false;
+        }
+        if g.last_crop_key.as_ref().is_some_and(|k| !k.has_next_page)
+            && page < app.pdf_viewer_total_pages
+        {
+            return has_page(page + 1);
+        }
+        return true;
     }
     false
 }
@@ -3213,6 +3549,9 @@ fn to_relative_px(
 /// top of page 1 at the top, and the bottom of the last page at the bottom
 /// of the viewport.
 fn move_scroll_target(g: &mut PageCache, delta_px: f64, total_pages: usize) {
+    if delta_px.abs() > f64::EPSILON {
+        g.scrolling_forward = delta_px >= 0.0;
+    }
     let default_h = g.default_page_h;
     let gap = g.page_gap;
     let viewport_h = f64::from(g.last_viewport_h);
@@ -3588,6 +3927,7 @@ mod kitty_placeholder_tests {
             page_fit: false,
             transparent_padding: false,
             dark_mode: false,
+            has_next_page: true,
         });
         state.last_encoded = Some(EncodedFrame {
             transmit_seq: String::new(),
@@ -3695,6 +4035,7 @@ mod kitty_placeholder_tests {
                 page_fit: true,
                 transparent_padding: false,
                 dark_mode: false,
+                has_next_page: true,
             });
             state.last_encoded = Some(EncodedFrame {
                 transmit_seq: "old upload".into(),
@@ -4018,5 +4359,161 @@ mod kitty_placeholder_tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn continuous_tiling_caps_terminal_vram_and_prefetches_nearest_seam_bands() {
+        let path = PathBuf::from("/tmp/papr-retina-budget-test.pdf");
+        // Simulate a 16" MacBook "More Space" Retina width (4112 px) with 6
+        // rendered 5500-px-tall pages (~90 MiB RGBA per page = ~540 MiB total).
+        let pixel_w = 4112u32;
+        let page_h = 5500u32;
+        let viewport_h = 2200i64;
+        let gap = 10i64;
+
+        // Viewport straddles the seam between page 3 (bottom 900 px visible)
+        // and page 4 (top 1290 px visible).
+        let slots =
+            layout_continuous_pages(3, 4600.0, 6, viewport_h, gap, i64::from(page_h), |_| {
+                Some(i64::from(page_h))
+            });
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].page, 3);
+        assert_eq!(slots[1].page, 4);
+
+        let desired = plan_continuous_tiles(
+            &TilePlanContext {
+                pdf_path: &path,
+                generation: 0,
+                pixel_w,
+                viewport_h,
+                gap,
+                slots: &slots,
+                last_page: 6,
+                scrolling_forward: true,
+                budget_bytes: MAX_TERMINAL_RGBA_BYTES,
+            },
+            |_| Some(page_h),
+        );
+
+        let total_bytes: usize = desired.iter().map(|t| t.rgba_bytes).sum();
+        assert!(
+            total_bytes <= MAX_TERMINAL_RGBA_BYTES,
+            "planned terminal bytes {total_bytes} exceeded budget {MAX_TERMINAL_RGBA_BYTES}"
+        );
+
+        // Every visible tile on page 3 (tile 2: 4096..5500) and page 4 (tile 0: 0..2048) must be included.
+        assert!(
+            desired
+                .iter()
+                .any(|t| t.key.0.2 == 3 && t.key.1 == 2 && t.visible)
+        );
+        assert!(
+            desired
+                .iter()
+                .any(|t| t.key.0.2 == 4 && t.key.1 == 0 && t.visible)
+        );
+        // Distant pages 1, 2, 5, 6 outside the [-viewport_h, 2*viewport_h) window are not uploaded.
+        assert!(!desired.iter().any(|t| matches!(t.key.0.2, 1 | 2 | 5 | 6)));
+    }
+
+    #[test]
+    fn horizontal_tiles_cover_viewport_seamlessly_and_evict_before_new_uploads() {
+        // Verify sub-cell pixel continuity across tile boundaries on a 4500 px page.
+        let page_h = 4500u32;
+        let page_top = -173i64;
+        let viewport_h = 2400i64;
+        let font_h = 20u32;
+
+        let mut covered_ranges = Vec::new();
+        for tile_idx in 0..tile_count_for_height(page_h) {
+            if let Some((start_y, tile_h)) = tile_geometry(page_h, tile_idx) {
+                let tile_top = page_top + i64::from(start_y);
+                if let Some(p) = page_placement(tile_top, i64::from(tile_h), viewport_h, font_h) {
+                    let screen_y0 = p.row * font_h + p.y_offset;
+                    let screen_y1 = screen_y0 + p.src_h;
+                    covered_ranges.push((screen_y0, screen_y1));
+                }
+            }
+        }
+        assert_eq!(covered_ranges.first().map(|r| r.0), Some(0));
+        assert_eq!(covered_ranges.last().map(|r| r.1), Some(2400));
+        for pair in covered_ranges.windows(2) {
+            assert_eq!(
+                pair[0].1, pair[1].0,
+                "gap or overlap between adjacent tiles"
+            );
+        }
+
+        // Verify `sync_continuous_uploads` emits `d=I` deletions BEFORE `a=t` uploads
+        // while retaining full pages in `g.pages`.
+        let path = PathBuf::from("/tmp/papr-evict-order-test.pdf");
+        let mut cache = PageCache::new(None);
+        let arc = Arc::new(Mutex::new(PageCache::new(None)));
+        let img = Arc::new(RgbaImage::from_pixel(4, 10, Rgba([10, 20, 30, 255])));
+        for pg in 1..=3 {
+            cache.pages.insert(
+                (path.clone(), 0, pg, DPI, 4),
+                RenderedPage {
+                    pixel_h: 10,
+                    image: Arc::clone(&img),
+                    base_image: Arc::clone(&img),
+                },
+            );
+        }
+        // Page 1 was previously uploaded (id=11); Page 3 is Ready to upload (id=22) and now visible.
+        cache.uploads.insert(
+            ((path.clone(), 0, 1, DPI, 4), 0),
+            KittyUpload::Uploaded {
+                id: 11,
+                file: None,
+                rgba_bytes: 160,
+            },
+        );
+        cache.uploads.insert(
+            ((path.clone(), 0, 3, DPI, 4), 0),
+            KittyUpload::Ready {
+                id: 22,
+                command: "\x1b_Gq=2,a=t,i=22;DATA\x1b\\".into(),
+                file: None,
+                rgba_bytes: 160,
+            },
+        );
+
+        let slots = vec![PageSlot {
+            page: 3,
+            top: 0,
+            height: 10,
+            rendered: true,
+        }];
+        // Use a small viewport so page 1 is outside [-prefetch, viewport + prefetch) -> wait:
+        // `plan_continuous_tiles` only inspects visible slots plus `first - 1` (page 2) and `last + 1`,
+        // so page 1 is immediately evicted from `uploads` while remaining in `cache.pages`!
+        let plan_ctx = TilePlanContext {
+            pdf_path: &path,
+            generation: 0,
+            pixel_w: 4,
+            viewport_h: 10,
+            gap: 2,
+            slots: &slots,
+            last_page: 3,
+            scrolling_forward: true,
+            budget_bytes: MAX_TERMINAL_RGBA_BYTES,
+        };
+        sync_continuous_uploads(&mut cache, &arc, &plan_ctx);
+
+        assert!(cache.pages.contains_key(&(path.clone(), 0, 1, DPI, 4)));
+        assert!(
+            !cache
+                .uploads
+                .contains_key(&((path.clone(), 0, 1, DPI, 4), 0))
+        );
+        assert!(matches!(
+            cache.uploads.get(&((path, 0, 3, DPI, 4), 0)),
+            Some(KittyUpload::Uploaded { id: 22, .. })
+        ));
+        let del_pos = cache.graphics_output.find("a=d,d=I,i=11");
+        let add_pos = cache.graphics_output.find("a=t,i=22");
+        assert!(matches!((del_pos, add_pos), (Some(d), Some(a)) if d < a));
     }
 }
